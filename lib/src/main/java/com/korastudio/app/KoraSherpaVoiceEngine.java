@@ -39,13 +39,18 @@ import org.json.JSONObject;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
 import java.text.Normalizer;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -54,6 +59,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Pattern;
 
 /**
@@ -71,7 +77,9 @@ public final class KoraSherpaVoiceEngine {
 
     private static final int STT_SAMPLE_RATE = 16000;
     private static final int VAD_WINDOW_SAMPLES = 512;
-    private static final int TTS_DEFAULT_SAMPLE_RATE = 24000;
+    private static final int TTS_DEFAULT_SAMPLE_RATE = 44100;
+    private static final int TTS_SUBCHUNK_MAX_CHARS = 90;
+    private static final int MAX_HTTP_REDIRECTS = 6;
 
     private static final Pattern SENSEVOICE_TAG_PATTERN = Pattern.compile("<\\|[^|>]+\\|>");
     private static final Pattern[] KOREAN_HALLUCINATION_PATTERNS = new Pattern[] {
@@ -315,6 +323,7 @@ public final class KoraSherpaVoiceEngine {
     private final Context appContext;
     private final Object sttLock = new Object();
     private final Object ttsLock = new Object();
+    private final Object ttsInferenceLock = new Object();
 
     private final AtomicBoolean sttRunning = new AtomicBoolean(false);
     private volatile Thread sttThread = null;
@@ -328,6 +337,7 @@ public final class KoraSherpaVoiceEngine {
 
     private final AtomicBoolean ttsStopRequested = new AtomicBoolean(false);
     private final AtomicBoolean ttsRunning = new AtomicBoolean(false);
+    private final AtomicLong ttsSessionSeq = new AtomicLong(0L);
     private volatile AudioTrack activeAudioTrack = null;
     private volatile OfflineTts cachedSupertonicTts = null;
     private volatile String cachedTtsSig = "";
@@ -541,6 +551,13 @@ public final class KoraSherpaVoiceEngine {
         }
 
         downloadSpecsToDirectory(modelId, targetDir, entry.files, cancelFlag, cb);
+        if (MODEL_SUPERTONIC3_KO.equals(modelId)) {
+            try {
+                validateSupertonicFilesOrThrow(targetDir);
+            } catch (IllegalStateException validationErr) {
+                throw new IOException(validationErr.getMessage(), validationErr);
+            }
+        }
     }
 
     private static void downloadSpecsToDirectory(
@@ -615,15 +632,38 @@ public final class KoraSherpaVoiceEngine {
         File tmpFile = new File(destFile.getAbsolutePath() + ".part");
         HttpURLConnection conn = null;
         try {
-            URL url = new URL(urlStr);
-            conn = (HttpURLConnection) url.openConnection();
-            conn.setInstanceFollowRedirects(true);
-            conn.setConnectTimeout(20_000);
-            conn.setReadTimeout(60_000);
-            conn.setRequestProperty("User-Agent", "RONA-Android-Voice/1.0");
-            int code = conn.getResponseCode();
-            if (code < 200 || code >= 300) {
-                throw new IOException("HTTP " + code + " (" + destFile.getName() + ")");
+            String currentUrl = urlStr;
+            for (int hop = 0; hop <= MAX_HTTP_REDIRECTS; hop++) {
+                if (cancelFlag != null && cancelFlag.get()) {
+                    throw new IOException("사용자가 다운로드를 취소했습니다.");
+                }
+                URL url = new URL(currentUrl);
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setInstanceFollowRedirects(false);
+                conn.setConnectTimeout(20_000);
+                conn.setReadTimeout(60_000);
+                conn.setRequestProperty("User-Agent", "RONA-Android-Voice/1.0");
+                int code = conn.getResponseCode();
+                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                    String location = conn.getHeaderField("Location");
+                    conn.disconnect();
+                    conn = null;
+                    if (location == null || location.trim().isEmpty()) {
+                        throw new IOException("리다이렉트 주소가 비어 있습니다: " + destFile.getName());
+                    }
+                    if (hop == MAX_HTTP_REDIRECTS) {
+                        throw new IOException("리다이렉트 허용 횟수를 초과했습니다: " + destFile.getName());
+                    }
+                    currentUrl = new URL(url, location.trim()).toString();
+                    continue;
+                }
+                if (code < 200 || code >= 300) {
+                    throw new IOException("HTTP " + code + " (" + destFile.getName() + ")");
+                }
+                break;
+            }
+            if (conn == null) {
+                throw new IOException("다운로드 연결을 열지 못했습니다: " + destFile.getName());
             }
             long totalBytes = conn.getContentLengthLong();
             long downloaded = 0L;
@@ -648,6 +688,14 @@ public final class KoraSherpaVoiceEngine {
                     }
                 }
                 out.flush();
+            }
+            if (downloaded <= 0L || tmpFile.length() <= 0L) {
+                throw new IOException("다운로드된 파일이 비어 있습니다: " + destFile.getName());
+            }
+            if (totalBytes > 0L && downloaded != totalBytes) {
+                throw new IOException(
+                    "다운로드 크기가 일치하지 않습니다: " + destFile.getName() + " (" + downloaded + "/" + totalBytes + ")"
+                );
             }
             if (destFile.exists()) {
                 //noinspection ResultOfMethodCallIgnored
@@ -1078,6 +1126,218 @@ public final class KoraSherpaVoiceEngine {
 
     // ───────────────────── 온디바이스 한국어 TTS (Supertonic-3) ─────────────────────
 
+    private static void deleteCorruptedFileAndThrow(File file, String reason) {
+        if (file != null && file.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            file.delete();
+        }
+        throw new IllegalStateException(reason);
+    }
+
+    private static String readUtf8File(File file) throws IOException {
+        try (InputStream in = new BufferedInputStream(new FileInputStream(file));
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                if (n > 0) out.write(buf, 0, n);
+            }
+            return new String(out.toByteArray(), StandardCharsets.UTF_8);
+        }
+    }
+
+    static void validateSupertonicFilesOrThrow(File dir) {
+        if (dir == null || !dir.isDirectory()) {
+            throw new IllegalStateException("Supertonic-3 모델 폴더를 찾을 수 없습니다. 음성 모델을 다시 설치해 주세요.");
+        }
+
+        // 1) tts.json (>= 256B, UTF-8 JSON with "ae" and "ttl")
+        File ttsJson = new File(dir, "tts.json");
+        if (!ttsJson.isFile() || ttsJson.length() < 256L) {
+            deleteCorruptedFileAndThrow(
+                ttsJson,
+                "Supertonic-3 설정 파일이 손상되었거나 불완전해 정리했습니다. 음성 모델을 다시 설치해 주세요."
+            );
+        }
+        try {
+            JSONObject obj = new JSONObject(readUtf8File(ttsJson));
+            if (!obj.has("ae") || obj.isNull("ae") || !obj.has("ttl") || obj.isNull("ttl")) {
+                deleteCorruptedFileAndThrow(
+                    ttsJson,
+                    "Supertonic-3 설정 파일 구조가 올바르지 않아 정리했습니다. 음성 모델을 다시 설치해 주세요."
+                );
+            }
+        } catch (IllegalStateException ise) {
+            throw ise;
+        } catch (Throwable t) {
+            deleteCorruptedFileAndThrow(
+                ttsJson,
+                "Supertonic-3 설정 파일을 읽을 수 없어 정리했습니다. 음성 모델을 다시 설치해 주세요."
+            );
+        }
+
+        // 2) unicode_indexer.bin (>= 65536B && length % 4 == 0)
+        File indexer = new File(dir, "unicode_indexer.bin");
+        long indexerLen = indexer.isFile() ? indexer.length() : -1L;
+        if (indexerLen < 65536L || (indexerLen % 4L) != 0L) {
+            deleteCorruptedFileAndThrow(
+                indexer,
+                "Supertonic-3 문자 인덱스 파일이 손상되어 정리했습니다. 음성 모델을 다시 설치해 주세요."
+            );
+        }
+
+        // 3) voice.bin (>= 48B, 6 little-endian int64 dims d0..d5 > 0, 48 + (d0*d1*d2 + d3*d4*d5)*4 == fileLength)
+        File voiceBin = new File(dir, "voice.bin");
+        long voiceLen = voiceBin.isFile() ? voiceBin.length() : -1L;
+        if (voiceLen < 48L) {
+            deleteCorruptedFileAndThrow(
+                voiceBin,
+                "Supertonic-3 화자 스타일 파일이 손상되어 정리했습니다. 음성 모델을 다시 설치해 주세요."
+            );
+        }
+        try (InputStream in = new FileInputStream(voiceBin)) {
+            byte[] header = new byte[48];
+            int offset = 0;
+            while (offset < header.length) {
+                int r = in.read(header, offset, header.length - offset);
+                if (r < 0) break;
+                offset += r;
+            }
+            if (offset < 48) {
+                deleteCorruptedFileAndThrow(
+                    voiceBin,
+                    "Supertonic-3 화자 스타일 헤더가 손상되어 정리했습니다. 음성 모델을 다시 설치해 주세요."
+                );
+            }
+            ByteBuffer bb = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
+            long d0 = bb.getLong();
+            long d1 = bb.getLong();
+            long d2 = bb.getLong();
+            long d3 = bb.getLong();
+            long d4 = bb.getLong();
+            long d5 = bb.getLong();
+            if (d0 <= 0L || d1 <= 0L || d2 <= 0L || d3 <= 0L || d4 <= 0L || d5 <= 0L) {
+                deleteCorruptedFileAndThrow(
+                    voiceBin,
+                    "Supertonic-3 화자 스타일 차원 정보가 손상되어 정리했습니다. 음성 모델을 다시 설치해 주세요."
+                );
+            }
+            long partA = Math.multiplyExact(Math.multiplyExact(d0, d1), d2);
+            long partB = Math.multiplyExact(Math.multiplyExact(d3, d4), d5);
+            long totalFloats = Math.addExact(partA, partB);
+            long expectedBytes = Math.addExact(48L, Math.multiplyExact(totalFloats, 4L));
+            if (expectedBytes != voiceLen) {
+                deleteCorruptedFileAndThrow(
+                    voiceBin,
+                    "Supertonic-3 화자 스타일 파일 크기가 일치하지 않아 정리했습니다. 음성 모델을 다시 설치해 주세요."
+                );
+            }
+        } catch (IllegalStateException ise) {
+            throw ise;
+        } catch (Throwable t) {
+            deleteCorruptedFileAndThrow(
+                voiceBin,
+                "Supertonic-3 화자 스타일 파일 검증에 실패해 정리했습니다. 음성 모델을 다시 설치해 주세요."
+            );
+        }
+
+        // 4) 4 ONNX model files (each >= 65536B)
+        String[] onnxNames = new String[] {
+            "duration_predictor.int8.onnx",
+            "text_encoder.int8.onnx",
+            "vector_estimator.int8.onnx",
+            "vocoder.int8.onnx",
+        };
+        for (String name : onnxNames) {
+            File onnxFile = new File(dir, name);
+            if (!onnxFile.isFile() || onnxFile.length() < 65536L) {
+                deleteCorruptedFileAndThrow(
+                    onnxFile,
+                    "Supertonic-3 모델 파일(" + name + ")이 손상되어 정리했습니다. 음성 모델을 다시 설치해 주세요."
+                );
+            }
+        }
+    }
+
+    static List<String> splitKoreanTtsSubChunks(String text, int maxChars) {
+        List<String> result = new ArrayList<>();
+        if (text == null) return result;
+        String clean = text.trim();
+        if (clean.isEmpty()) return result;
+        int limit = Math.max(24, maxChars);
+
+        List<String> sentences = new ArrayList<>();
+        StringBuilder cur = new StringBuilder();
+        int len = clean.length();
+        for (int i = 0; i < len; i++) {
+            char ch = clean.charAt(i);
+            if (ch == '\r') continue;
+            if (ch == '\n') {
+                String seg = cur.toString().trim();
+                if (!seg.isEmpty()) sentences.add(seg);
+                cur.setLength(0);
+                continue;
+            }
+            cur.append(ch);
+            boolean isTerminal = (ch == '.' || ch == '!' || ch == '?' || ch == '~' || ch == '…');
+            if (isTerminal) {
+                // 소수점(3.5%, 1.2만)은 문장 경계로 자르지 않음
+                if (ch == '.' && i + 1 < len && Character.isDigit(clean.charAt(i + 1))) {
+                    continue;
+                }
+                // 연속 문장부호(... !? 등)는 함께 묶음
+                while (i + 1 < len) {
+                    char next = clean.charAt(i + 1);
+                    if (next == '.' || next == '!' || next == '?' || next == '~' || next == '…'
+                        || next == '"' || next == '\'' || next == '”' || next == '’' || next == ')' || next == ']') {
+                        cur.append(next);
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                String seg = cur.toString().trim();
+                if (!seg.isEmpty()) sentences.add(seg);
+                cur.setLength(0);
+            }
+        }
+        String tail = cur.toString().trim();
+        if (!tail.isEmpty()) sentences.add(tail);
+
+        for (String sentence : sentences) {
+            String rest = sentence.trim();
+            while (rest.length() > limit) {
+                int cut = -1;
+                int minCut = Math.max(12, limit / 2);
+                for (int j = Math.min(limit, rest.length() - 1); j >= minCut; j--) {
+                    char c = rest.charAt(j);
+                    if (c == ',' || c == ';' || c == ':' || c == '·') {
+                        cut = j + 1;
+                        break;
+                    }
+                }
+                if (cut < 0) {
+                    for (int j = Math.min(limit, rest.length() - 1); j >= minCut; j--) {
+                        if (Character.isWhitespace(rest.charAt(j))) {
+                            cut = j;
+                            break;
+                        }
+                    }
+                }
+                if (cut <= 0) {
+                    cut = limit;
+                }
+                String head = rest.substring(0, cut).trim();
+                if (!head.isEmpty()) result.add(head);
+                rest = rest.substring(cut).trim();
+            }
+            if (!rest.isEmpty()) {
+                result.add(rest);
+            }
+        }
+        return result;
+    }
+
     private OfflineTts getOrCreateSupertonicTts() {
         synchronized (ttsLock) {
             if (!isModelInstalled(appContext, MODEL_SUPERTONIC3_KO)) {
@@ -1095,6 +1355,8 @@ public final class KoraSherpaVoiceEngine {
                 }
                 cachedSupertonicTts = null;
             }
+            validateSupertonicFilesOrThrow(dir);
+
             OfflineTtsSupertonicModelConfig st = new OfflineTtsSupertonicModelConfig();
             st.setDurationPredictor(new File(dir, "duration_predictor.int8.onnx").getAbsolutePath());
             st.setTextEncoder(new File(dir, "text_encoder.int8.onnx").getAbsolutePath());
@@ -1126,112 +1388,198 @@ public final class KoraSherpaVoiceEngine {
         String lang,
         TtsListener listener
     ) {
-        stopTts();
+        final long mySeq = ttsSessionSeq.incrementAndGet();
+        ttsStopRequested.set(true);
+        releaseAudioTrackSafe();
+
         final String text = rawText != null ? Normalizer.normalize(rawText.trim(), Normalizer.Form.NFC) : "";
         if (text.isEmpty()) {
             if (listener != null) listener.onError("EMPTY_TEXT", "합성할 텍스트가 비어 있습니다.");
             return;
         }
+        final List<String> subChunks = splitKoreanTtsSubChunks(text, TTS_SUBCHUNK_MAX_CHARS);
+        if (subChunks.isEmpty()) {
+            if (listener != null) listener.onError("EMPTY_TEXT", "합성할 텍스트가 비어 있습니다.");
+            return;
+        }
+
         final int clampedSid = Math.max(0, Math.min(9, speakerId));
         final int clampedSteps = Math.max(4, Math.min(12, numSteps));
         final float clampedSpeed = Math.max(0.5f, Math.min(2.0f, speed > 0f ? speed : 1.0f));
         final String effectiveLang = (lang == null || lang.trim().isEmpty()) ? "ko" : lang.trim().toLowerCase(Locale.ROOT);
 
-        ttsStopRequested.set(false);
-        ttsRunning.set(true);
+        synchronized (ttsInferenceLock) {
+            if (ttsSessionSeq.get() != mySeq) {
+                if (listener != null) listener.onStopped();
+                return;
+            }
+            ttsStopRequested.set(false);
+            ttsRunning.set(true);
 
-        try {
-            OfflineTts tts = getOrCreateSupertonicTts();
-            int sampleRate = tts.sampleRate() > 0 ? tts.sampleRate() : TTS_DEFAULT_SAMPLE_RATE;
-
-            int minBuf = AudioTrack.getMinBufferSize(
-                sampleRate,
-                AudioFormat.CHANNEL_OUT_MONO,
-                AudioFormat.ENCODING_PCM_FLOAT
-            );
-            AudioTrack track = new AudioTrack.Builder()
-                .setAudioAttributes(
-                    new AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build()
-                )
-                .setAudioFormat(
-                    new AudioFormat.Builder()
-                        .setSampleRate(sampleRate)
-                        .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
-                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                        .build()
-                )
-                .setBufferSizeInBytes(Math.max(minBuf * 2, sampleRate * 4))
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .build();
-
-            activeAudioTrack = track;
-            track.play();
-            if (listener != null) listener.onStarted(sampleRate);
-
-            GenerationConfig gen = new GenerationConfig();
-            gen.setSid(clampedSid);
-            gen.setNumSteps(clampedSteps);
-            gen.setSpeed(clampedSpeed);
-            gen.setExtra(Collections.singletonMap("lang", effectiveLang));
-
-            final int[] chunkCounter = new int[] { 0 };
-            final int[] sampleCounter = new int[] { 0 };
-            final boolean[] wroteViaCallback = new boolean[] { false };
-
-            GeneratedAudio audio = tts.generateWithConfigAndCallback(text, gen, (float[] samples) -> {
-                if (ttsStopRequested.get()) {
-                    return 0;
+            AudioTrack track = null;
+            try {
+                OfflineTts tts = getOrCreateSupertonicTts();
+                if (ttsStopRequested.get() || ttsSessionSeq.get() != mySeq) {
+                    if (listener != null) listener.onStopped();
+                    return;
                 }
-                if (samples != null && samples.length > 0) {
-                    wroteViaCallback[0] = true;
-                    writeFloatSamples(track, samples);
-                    chunkCounter[0] += 1;
-                    sampleCounter[0] += samples.length;
-                    if (listener != null) {
-                        listener.onProgress(chunkCounter[0], sampleCounter[0]);
+
+                int sampleRate = tts.sampleRate() > 0 ? tts.sampleRate() : TTS_DEFAULT_SAMPLE_RATE;
+                int minBuf = AudioTrack.getMinBufferSize(
+                    sampleRate,
+                    AudioFormat.CHANNEL_OUT_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT
+                );
+                if (minBuf <= 0) {
+                    minBuf = sampleRate * 2;
+                }
+                int bufferSizeBytes = Math.max(minBuf * 2, sampleRate * 2);
+
+                track = new AudioTrack.Builder()
+                    .setAudioAttributes(
+                        new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        new AudioFormat.Builder()
+                            .setSampleRate(sampleRate)
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(bufferSizeBytes)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build();
+
+                if (track.getState() != AudioTrack.STATE_INITIALIZED) {
+                    throw new IllegalStateException("안드로이드 오디오 출력 초기화에 실패했습니다.");
+                }
+
+                activeAudioTrack = track;
+                track.play();
+                if (listener != null) listener.onStarted(sampleRate);
+
+                GenerationConfig gen = new GenerationConfig();
+                gen.setSid(clampedSid);
+                gen.setNumSteps(clampedSteps);
+                gen.setSpeed(clampedSpeed);
+                gen.setExtra(Collections.singletonMap("lang", effectiveLang));
+
+                int chunkCounter = 0;
+                long totalFramesWritten = 0L;
+
+                for (String subChunk : subChunks) {
+                    if (ttsStopRequested.get() || ttsSessionSeq.get() != mySeq) {
+                        break;
+                    }
+                    GeneratedAudio audio = tts.generateWithConfig(subChunk, gen);
+                    if (ttsStopRequested.get() || ttsSessionSeq.get() != mySeq) {
+                        break;
+                    }
+                    float[] samples = audio != null ? audio.getSamples() : null;
+                    if (samples != null && samples.length > 0) {
+                        int written = writeFloatSamplesAsPcm16(track, samples, mySeq);
+                        chunkCounter += 1;
+                        totalFramesWritten += written;
+                        if (listener != null && !ttsStopRequested.get() && ttsSessionSeq.get() == mySeq) {
+                            listener.onProgress(chunkCounter, (int) Math.min(Integer.MAX_VALUE, totalFramesWritten));
+                        }
                     }
                 }
-                return ttsStopRequested.get() ? 0 : 1;
-            });
 
-            if (!ttsStopRequested.get() && !wroteViaCallback[0] && audio != null && audio.getSamples() != null && audio.getSamples().length > 0) {
-                writeFloatSamples(track, audio.getSamples());
-                sampleCounter[0] += audio.getSamples().length;
-                if (listener != null) {
-                    listener.onProgress(1, sampleCounter[0]);
+                if (ttsStopRequested.get() || ttsSessionSeq.get() != mySeq) {
+                    if (listener != null) listener.onStopped();
+                } else {
+                    waitForAudioTrackDrain(track, totalFramesWritten, sampleRate, mySeq);
+                    if (ttsStopRequested.get() || ttsSessionSeq.get() != mySeq) {
+                        if (listener != null) listener.onStopped();
+                    } else if (listener != null) {
+                        listener.onCompleted();
+                    }
+                }
+            } catch (Throwable t) {
+                if (ttsStopRequested.get() || ttsSessionSeq.get() != mySeq) {
+                    if (listener != null) listener.onStopped();
+                } else if (listener != null) {
+                    listener.onError(
+                        "SHERPA_TTS_ERROR",
+                        t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()
+                    );
+                }
+            } finally {
+                ttsRunning.set(false);
+                if (track != null && activeAudioTrack == track) {
+                    releaseAudioTrackSafe();
+                } else if (track != null) {
+                    try {
+                        track.release();
+                    } catch (Throwable ignored) {
+                    }
                 }
             }
-
-            if (ttsStopRequested.get()) {
-                if (listener != null) listener.onStopped();
-            } else {
-                if (listener != null) listener.onCompleted();
-            }
-        } catch (Throwable t) {
-            if (ttsStopRequested.get()) {
-                if (listener != null) listener.onStopped();
-            } else if (listener != null) {
-                listener.onError("SHERPA_TTS_ERROR", t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
-            }
-        } finally {
-            ttsRunning.set(false);
-            releaseAudioTrackSafe();
         }
     }
 
-    private void writeFloatSamples(AudioTrack track, float[] samples) {
+    private int writeFloatSamplesAsPcm16(AudioTrack track, float[] samples, long mySeq) {
+        if (samples == null || samples.length == 0) return 0;
+        short[] pcm16 = new short[samples.length];
+        for (int i = 0; i < samples.length; i++) {
+            float v = samples[i];
+            if (!Float.isFinite(v)) {
+                pcm16[i] = 0;
+            } else {
+                float clamped = Math.max(-1.0f, Math.min(1.0f, v));
+                int quantized = Math.round(clamped * 32767.0f);
+                pcm16[i] = (short) Math.max(-32768, Math.min(32767, quantized));
+            }
+        }
         int offset = 0;
-        while (offset < samples.length && !ttsStopRequested.get()) {
-            int written = track.write(samples, offset, samples.length - offset, AudioTrack.WRITE_BLOCKING);
+        while (offset < pcm16.length && !ttsStopRequested.get() && ttsSessionSeq.get() == mySeq) {
+            int written = track.write(pcm16, offset, pcm16.length - offset, AudioTrack.WRITE_BLOCKING);
             if (written <= 0) break;
             offset += written;
+        }
+        return offset;
+    }
+
+    private void waitForAudioTrackDrain(AudioTrack track, long totalFramesWritten, int sampleRate, long mySeq) {
+        if (track == null || totalFramesWritten <= 0L || sampleRate <= 0) return;
+        try {
+            long initialHead = track.getPlaybackHeadPosition() & 0xFFFFFFFFL;
+            long remainingAtEnd = Math.max(0L, totalFramesWritten - initialHead);
+            long maxWaitMs = Math.min(5000L, Math.max(250L, (remainingAtEnd * 1000L / sampleRate) + 450L));
+            long deadlineMs = System.currentTimeMillis() + maxWaitMs;
+            long lastHead = -1L;
+            long stagnantSince = 0L;
+            while (!ttsStopRequested.get() && ttsSessionSeq.get() == mySeq) {
+                long head = track.getPlaybackHeadPosition() & 0xFFFFFFFFL;
+                if (head >= totalFramesWritten) break;
+                long now = System.currentTimeMillis();
+                if (now >= deadlineMs) break;
+                if (head == lastHead) {
+                    if (stagnantSince == 0L) stagnantSince = now;
+                    else if (now - stagnantSince >= 350L) break;
+                } else {
+                    lastHead = head;
+                    stagnantSince = 0L;
+                }
+                long remFrames = totalFramesWritten - head;
+                long sleepMs = Math.max(15L, Math.min(50L, (remFrames * 1000L) / sampleRate));
+                try {
+                    Thread.sleep(sleepMs);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+        } catch (Throwable ignored) {
         }
     }
 
     public void stopTts() {
+        ttsSessionSeq.incrementAndGet();
         ttsStopRequested.set(true);
         releaseAudioTrackSafe();
     }
@@ -1275,11 +1623,13 @@ public final class KoraSherpaVoiceEngine {
                 cachedVadSig = "";
             }
         }
-        synchronized (ttsLock) {
-            if (cachedSupertonicTts != null) {
-                try { cachedSupertonicTts.release(); } catch (Throwable ignored) {}
-                cachedSupertonicTts = null;
-                cachedTtsSig = "";
+        synchronized (ttsInferenceLock) {
+            synchronized (ttsLock) {
+                if (cachedSupertonicTts != null) {
+                    try { cachedSupertonicTts.release(); } catch (Throwable ignored) {}
+                    cachedSupertonicTts = null;
+                    cachedTtsSig = "";
+                }
             }
         }
     }
