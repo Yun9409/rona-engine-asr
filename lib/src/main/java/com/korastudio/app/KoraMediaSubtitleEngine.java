@@ -88,11 +88,9 @@ public final class KoraMediaSubtitleEngine {
 
     private static final String SENSEVOICE_DIR_NAME = "sensevoice-small";
     private static final String[] SENSEVOICE_MODEL_URLS = new String[] {
-        "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09/resolve/main/model.int8.onnx",
         "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/model.int8.onnx"
     };
     private static final String[] SENSEVOICE_TOKENS_URLS = new String[] {
-        "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09/resolve/main/tokens.txt",
         "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/tokens.txt"
     };
 
